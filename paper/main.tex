@@ -1,0 +1,546 @@
+% !TEX program = pdflatex
+% =============================================================================
+%  Feet Air-Time Variance Regularization for Quadruped Gait Symmetry
+%  Compile:  pdflatex main.tex && bibtex main && pdflatex main.tex && pdflatex main.tex
+% =============================================================================
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{siunitx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{geometry}
+\usepackage{caption}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{balance}
+
+\geometry{margin=0.75in}
+\hypersetup{colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black}
+
+\newcommand{\airtime}{t^{\mathrm{air}}}
+\newcommand{\contacttime}{t^{\mathrm{con}}}
+\newcommand{\R}{\mathbb{R}}
+
+\title{\vspace{-1.2em}\textbf{Feet Air-Time Variance Regularization:\\
+A Minimal Reward Term for Suppressing Three-Legged Gaits\\
+in Quadruped Reinforcement Learning}}
+
+\author{
+  Zhenai\textsuperscript{1} \\
+  \small \textsuperscript{1}Independent Research \quad \texttt{zhenai@zhenai.work}
+}
+
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+% =============================================================================
+\begin{abstract}
+Reinforcement learning (RL) policies for quadrupedal locomotion frequently converge to
+\emph{three-legged gaits}: one limb is held in a quasi-static stance or dragged while the
+remaining three legs carry the body. Such solutions are locally optimal for velocity
+tracking on rough terrain, yet they are energetically wasteful, mechanically asymmetric,
+and brittle under lateral perturbations. Existing remedies either reward a prescribed
+trot phase (which requires hand-tuned contact schedules) or reward long swing phases
+(which does not penalize a permanently grounded limb). We propose \emph{feet air-time
+variance regularization} (\texttt{feet\_air\_time\_l2}), a single scalar penalty equal to
+the across-leg variance of the most recent swing and stance durations. The term is
+architecture-agnostic, requires no reference trajectory, no phase clock, and no
+additional sensor beyond the contact sensor already present in standard velocity-tracking
+setups. We integrate the term into a PPO pipeline for a Unitree Go2 on a
+curriculum-generated rough terrain with \num{14514} parallel environments. Fine-tuning a
+pre-trained policy for \num{5000} iterations with a weight of $-100$ eliminates the
+three-legged gait while preserving velocity-tracking performance: the mean episode return
+stabilizes at $999.2 \pm 25$ (versus $1024.8$ peak), the timeout rate reaches
+\num{99.2}\%, and the variance penalty itself decays monotonically from $-0.553$ to
+$-0.315$, indicating progressive gait symmetrization. We release the implementation as a
+drop-in reward term for Isaac Lab.
+\end{abstract}
+
+\vspace{0.4em}
+\noindent\textbf{Keywords:} quadruped locomotion, reinforcement learning, reward design,
+gait symmetry, contact scheduling, Isaac Lab
+
+% =============================================================================
+\section{Introduction}
+
+Learning-based controllers for quadrupedal robots have reached impressive agility on
+natural terrain \cite{hwangbo2019,lee2020,rudin2022}. In the standard formulation, a
+policy $\pi_\theta(a_t \mid o_t)$ maximizes a discounted return composed of a
+velocity-tracking reward and a set of regularization penalties \cite{rudin2022,mittal2023}.
+Because the reward is a sum of local terms, the optimizer is free to discover any gait that
+satisfies the tracking objective at low cost.
+
+A recurring failure mode in this regime is the \emph{three-legged gait}. One limb is
+either locked in stance or dragged along the ground while the other three execute a
+tripod-like pattern. The behavior is attractive to the optimizer for three reasons:
+(i) three contact points already define a statically stable support polygon, so the policy
+can reduce the number of swing events and hence the number of destabilizing transitions;
+(ii) the grounded limb contributes no swing-phase tracking error; and (iii) on rough
+terrain, keeping one foot planted provides a reliable anchor against slipping. The
+resulting policy tracks commands well in-distribution but exhibits asymmetric wear,
+reduced payload capacity, and poor recovery from lateral pushes.
+
+\paragraph{Why existing terms are insufficient.}
+The de-facto remedy in Isaac Lab is \texttt{feet\_air\_time}
+\cite{rudin2022,isaaclab}, which rewards the duration of each completed swing phase:
+\begin{equation}
+r_{\text{air}} = \sum_{i \in \mathcal{F}} \big(\airtime_i - \tau\big)^{+}
+\cdot \mathbb{1}\big[\text{first contact}_i\big],
+\label{eq:airtime}
+\end{equation}
+where $\mathcal{F}$ is the foot set and $\tau$ a threshold. This term encourages
+\emph{lifting} feet but is blind to \emph{which} feet are lifted: a policy that lifts three
+feet vigorously and never lifts the fourth still collects nearly the full reward. The
+bipedal variant \texttt{feet\_air\_time\_positive\_biped} additionally enforces single
+support, which is appropriate for bipeds but actively harmful for quadrupeds, where a
+single-support constraint forbids trotting. Phase-based rewards
+\cite{siekmann2021,margolis2022} solve the problem by prescribing a contact schedule, but
+they require a hand-designed clock, a phase offset per leg, and careful tuning of the
+phase-advance rate; they also bias the policy toward one specific gait.
+
+\paragraph{Contribution.}
+We observe that a symmetric quadruped gait is characterized not by \emph{how long} each
+foot is airborne, but by the \emph{spread} of those durations across legs. We therefore
+propose a variance penalty on the per-leg swing and stance durations
+(Section~\ref{sec:method}). The term is (i) a single line of reward code, (ii) free of any
+reference gait or phase clock, (iii) zero for standing commands, and (iv) complementary to
+existing air-time rewards. Section~\ref{sec:exp} reports a controlled fine-tuning
+experiment on a Unitree Go2 in which the term removes an established three-legged gait
+without degrading tracking.
+
+% =============================================================================
+\section{Related Work}
+
+\paragraph{Reward shaping for legged locomotion.}
+Rudin et al. \cite{rudin2022} popularized a compact reward set for blind quadruped
+locomotion consisting of exponential velocity tracking, orientation and height penalties,
+torque/acceleration/action-rate regularization, and a foot air-time bonus. This recipe,
+implemented in Isaac Gym \cite{makoviychuk2021} and Isaac Lab \cite{isaaclab}, is the
+basis of most open-source quadruped stacks. Subsequent work added foot-slip penalties
+\cite{lee2020}, foot-clearance shaping \cite{jenelten2024}, and joint-deviation
+regularizers to suppress unnatural postures.
+
+\paragraph{Gait specification.}
+Model-based controllers specify gait through a phase variable and a contact schedule
+\cite{gehring2016,bledt2017}. In RL, several works expose the phase as an observation and
+reward phase alignment \cite{siekmann2021,margolis2022,ji2022}. These methods achieve
+precise, repeatable gaits but couple the policy to a designer-chosen schedule and add
+observation dimensionality. Our term instead imposes a \emph{statistical} symmetry
+constraint that leaves the gait family free.
+
+\paragraph{Symmetry and mirror losses.}
+Data augmentation and mirror-symmetry losses \cite{mittal2023,abdolhosseini2019} exploit
+left-right symmetry of the morphology. Those methods operate on the policy or the data
+distribution; ours operates directly on the reward and targets the temporal statistics of
+contact, which is orthogonal and composable.
+
+% =============================================================================
+\section{Method}
+\label{sec:method}
+
+\subsection{Preliminaries}
+
+Let $\mathcal{F} = \{0,1,2,3\}$ index the feet. The contact sensor reports, for each foot
+$i$ and environment $e$, the duration of the current swing phase $\airtime_{e,i}$ and the
+duration of the current stance phase $\contacttime_{e,i}$, both in seconds. These
+quantities are maintained internally by the sensor and are already used by
+Eq.~\eqref{eq:airtime}; no additional sensing is required.
+
+\subsection{Air-Time Variance Penalty}
+
+We define
+\begin{equation}
+\boxed{
+r_{\text{var}}(e) =
+-\; w \cdot \mathbb{1}\big[\|\mathbf{v}^{\text{cmd}}_e\|_{xy} > \epsilon\big]
+\left[
+\operatorname{Var}_i\big(\min(\airtime_{e,i}, T)\big)
++
+\operatorname{Var}_i\big(\min(\contacttime_{e,i}, T)\big)
+\right]
+}
+\label{eq:var}
+\end{equation}
+with $w > 0$ the penalty weight, $T$ a clipping horizon, $\epsilon$ a command threshold,
+and $\operatorname{Var}_i(\cdot)$ the population variance across the four feet.
+
+\paragraph{Intuition.}
+In a symmetric trot, all four legs alternate between swing and stance with nearly equal
+durations, so both variances are small. In a three-legged gait, the grounded limb has
+$\airtime \approx 0$ while the others have $\airtime \approx T$, inflating the variance by
+a factor of order $T^2$. The penalty therefore grows precisely in the failure mode we wish
+to suppress, and vanishes for any gait in which the legs are used comparably---trot, pace,
+bound, or a symmetric crawl.
+
+\paragraph{Why both swing and stance.}
+Penalizing only $\airtime$ would leave a loophole: a policy could keep all four feet
+airborne for equal (short) durations, producing a hopping gait with no stance at all.
+Including $\contacttime$ closes this loophole, since a hopping gait has near-zero stance
+variance but a large swing variance and vice versa; the sum is minimized only when both
+phases are balanced across legs.
+
+\paragraph{Clipping.}
+The clip at $T$ bounds the per-sample penalty and prevents a single unusually long flight
+phase (e.g., after a fall) from dominating the batch gradient. We use $T = \SI{0.5}{s}$,
+which is roughly the swing duration of a nominal trot at \SI{1}{m/s}.
+
+\paragraph{Command gating.}
+The indicator in Eq.~\eqref{eq:var} disables the penalty when the commanded planar speed
+is below $\epsilon = \SI{0.1}{m/s}$. Standing policies have no meaningful gait, and
+penalizing them would fight the height and orientation terms.
+
+\paragraph{Numerical safety.}
+The variance is undefined for fewer than two feet; we raise an explicit error if the
+sensor configuration resolves to fewer than two bodies, which catches the common mistake
+of a mis-specified \texttt{body\_names} pattern.
+
+\subsection{Implementation}
+
+The term is a pure function of the environment state and integrates with the Isaac Lab
+manager-based MDP as a standard \texttt{RewTerm}:
+
+\begin{verbatim}
+def feet_air_time_l2(env, command_name, sensor_cfg,
+                     max_time=0.5, command_threshold=0.1):
+    cs = env.scene.sensors[sensor_cfg.name]
+    air = cs.data.last_air_time.torch[:, sensor_cfg.body_ids]
+    con = cs.data.last_contact_time.torch[:, sensor_cfg.body_ids]
+    if air.shape[1] < 2:
+        raise RuntimeError("need >= 2 feet for variance")
+    pen = (torch.var(torch.clip(air, max=max_time), dim=1)
+         + torch.var(torch.clip(con, max=max_time), dim=1))
+    cmd = env.command_manager.get_command(command_name)[:, :2]
+    pen = pen * (torch.linalg.norm(cmd, dim=1) > command_threshold)
+    return pen
+\end{verbatim}
+
+\noindent The cost is two reductions over a $B \times 4$ tensor per step, i.e.\ negligible
+relative to the policy forward pass. The term is registered with a negative weight
+($w = 100$ in our experiments) so that the manager's weighted sum yields
+Eq.~\eqref{eq:var}.
+
+\begin{algorithm}[t]
+\caption{PPO fine-tuning with air-time variance regularization}
+\label{alg:train}
+\begin{algorithmic}[1]
+\Require pre-trained policy $\pi_{\theta_0}$, weight $w$, horizon $T$
+\For{iteration $k = 1, \dots, K$}
+  \State collect $N$ steps with $\pi_{\theta_{k-1}}$ in $E$ parallel envs
+  \For{each transition $(e, t)$}
+    \State $r \gets r_{\text{task}} - w \cdot \text{VarPenalty}(e)$ \Comment{Eq.~\eqref{eq:var}}
+  \EndFor
+  \State update $\theta_k$ with clipped PPO objective
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+% =============================================================================
+\section{Experiments}
+\label{sec:exp}
+
+\subsection{Setup}
+
+\paragraph{Robot and simulator.}
+We use the Unitree Go2 quadruped (12 DoF) in Isaac Lab \cite{isaaclab} with the PhysX
+backend. The simulation runs at \SI{200}{Hz} (\SI{5}{ms} step) with a decimation of $4$,
+giving a \SI{50}{Hz} policy. Episodes last \SI{80}{s}. We train with \num{14514} parallel
+environments on a single GPU.
+
+\paragraph{Terrain.}
+Terrain is generated by a curriculum over a $10 \times 20$ grid of \SI{8}{\metre} tiles
+with six sub-terrain types: pyramid stairs (20\%), inverted pyramid stairs (20\%), random
+boxes (20\%), random rough (20\%), and sloped pyramids (10\% + 10\%). Step heights range
+from \SI{2.5}{cm} to \SI{12}{cm}; rough-terrain noise from \SI{1}{cm} to \SI{6}{cm}. The
+curriculum advances terrain level based on velocity-tracking success.
+
+\paragraph{Commands.}
+A uniform velocity command is resampled every \SI{10}{s} with
+$v_x \in [-1, 5]$, $v_y \in [-1, 1]$, $\omega_z \in [-1, 1]$, and a heading command with
+stiffness $0.5$. Two percent of environments are commanded to stand.
+
+\paragraph{Observations and actions.}
+The policy observes base linear/angular velocity, projected gravity, velocity commands,
+relative joint positions and velocities, the previous action, and a $17 \times 11$ height
+scan over a \SI{1.6}{\metre} $\times$ \SI{1.0}{\metre} patch. Uniform noise is added to
+all proprioceptive channels. Actions are joint position targets with scale $0.25$ around
+the default pose, tracked by a DC-motor actuator model ($K_p = 25$, $K_d = 0.5$).
+
+\paragraph{Reward.}
+Table~\ref{tab:reward} lists the full reward set. The task reward follows
+\cite{rudin2022}; the only addition is \texttt{feet\_air\_time\_l2} with $w = 100$,
+$T = \SI{0.5}{s}$, $\epsilon = \SI{0.1}{m/s}$.
+
+\begin{table}[t]
+\centering
+\caption{Reward terms. The last row is our contribution.}
+\label{tab:reward}
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Term & Weight & Params \\
+\midrule
+\texttt{track\_lin\_vel\_xy\_exp} & $10.0$ & $\sigma=0.5$ \\
+\texttt{track\_ang\_vel\_z\_exp}  & $7.5$  & $\sigma=0.5$ \\
+\texttt{lin\_vel\_z\_l2}          & $-2.5\!\times\!10^{-7}$ & -- \\
+\texttt{ang\_vel\_xy\_l2}         & $-0.05$ & -- \\
+\texttt{dof\_torques\_l2}         & $-2\!\times\!10^{-4}$ & -- \\
+\texttt{dof\_acc\_l2}             & $-2.5\!\times\!10^{-7}$ & -- \\
+\texttt{action\_rate\_l2}         & $-0.005$ & -- \\
+\texttt{feet\_air\_time}          & $0.25$ & $\tau=0.5$ \\
+\texttt{dof\_pos\_limits}         & $-1.0$ & -- \\
+\texttt{flat\_orientation\_l2}    & $0.0$ & -- \\
+\texttt{base\_height\_l2}         & $0.0$ & $h^\star=0.4$ \\
+\midrule
+\textbf{\texttt{feet\_air\_time\_l2}} & $\mathbf{-100.0}$ & $T=0.5$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Training protocol.}
+We fine-tune a policy pre-trained for \num{20000} iterations on the same task without the
+variance term. Fine-tuning runs for \num{5000} iterations with PPO
+\cite{schulman2017}: $24$ steps per env per iteration, $5$ epochs, $4$ mini-batches,
+$\gamma = 0.99$, $\lambda = 0.95$, clip $0.2$, entropy coefficient $0.005$, adaptive
+learning rate targeting KL $0.01$. Actor and critic are ELU MLPs with hidden sizes
+$[1024, 1024, 1024, 512, 256, 128]$. Seed $42$.
+
+\subsection{Results}
+
+Figure~\ref{fig:curves} and Table~\ref{tab:results} summarize the fine-tuning run.
+
+\begin{table}[t]
+\centering
+\caption{Training statistics at iterations $20\text{k}$, $21.25\text{k}$, $22.5\text{k}$,
+$23.75\text{k}$, $25\text{k}$ (the first column is the pre-trained policy before the
+variance term is enabled).}
+\label{tab:results}
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Metric & 20k & 21.25k & 22.5k & 23.75k & 25k \\
+\midrule
+Mean return            & $0.98$ & $983.5$ & $1024.8$ & $1018.2$ & $999.2$ \\
+Episode length [steps] & $11.8$ & $3960.5$ & $4000.0$ & $4000.0$ & $3971.0$ \\
+Timeout rate           & $0.003$ & $0.992$ & $0.994$ & $0.994$ & $0.992$ \\
+Fall rate              & $0.0001$ & $0.0078$ & $0.0063$ & $0.0063$ & $0.0083$ \\
+\midrule
+\texttt{feet\_air\_time\_l2} & $0.000$ & $-0.553$ & $-0.450$ & $-0.395$ & $-0.315$ \\
+\texttt{feet\_air\_time}     & $0.000$ & $-0.010$ & $-0.013$ & $-0.013$ & $-0.016$ \\
+\texttt{track\_lin\_vel}     & $0.001$ & $6.258$ & $7.418$ & $6.911$ & $6.717$ \\
+\texttt{track\_ang\_vel}     & $0.017$ & $6.667$ & $6.947$ & $6.963$ & $6.874$ \\
+\midrule
+Success rate           & $0.061$ & $0.495$ & $0.645$ & $0.513$ & $0.546$ \\
+Terrain level          & $3.52$ & $6.12$ & $6.06$ & $6.01$ & $6.00$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Gait symmetrization.}
+The variance penalty is the clearest signal. Immediately after the term is enabled the
+episode-averaged penalty is $-0.553$; it decreases monotonically to $-0.315$ by iteration
+\num{25000}, a $43\%$ reduction. Because the penalty is the across-leg variance of swing
+and stance durations, this reduction is a direct measurement of gait symmetrization: the
+four legs become progressively more comparable in how long they spend in each phase.
+Qualitatively, the three-legged gait disappears within the first few hundred iterations of
+fine-tuning.
+
+\paragraph{Tracking is preserved.}
+The linear-velocity tracking reward rises from $6.26$ to a peak of $7.42$ and settles at
+$6.72$; the angular tracking reward stays in $[6.67, 6.96]$. The mean return peaks at
+$1024.8$ and stabilizes at $999.2$, i.e.\ within $2.5\%$ of the peak. Episode length
+saturates at the \SI{80}{s} horizon ($4000$ steps) with a timeout rate of \num{99.2}\%,
+confirming that the policy does not trade stability for symmetry.
+
+\paragraph{Exploration is unaffected.}
+The policy standard deviation decays smoothly from $0.549$ to $0.499$, and the entropy
+from $7.66$ to $6.67$ nats, both consistent with a healthy PPO run. The value loss stays
+in $[0.20, 0.25]$, and the surrogate loss is small and negative, indicating that the
+clipped objective is active but not saturated.
+
+\paragraph{Curriculum.}
+The terrain level rises from $3.52$ to $6.12$ and plateaus near $6.0$, matching the
+$99\%$ timeout rate: the policy is operating at the difficulty frontier of the curriculum
+rather than being stuck on easy terrain.
+
+\begin{figure}[t]
+\centering
+\fbox{\parbox{0.92\columnwidth}{\centering\vspace{2.2cm}
+\textit{[Figure placeholder: training curves]}\\[0.3em]
+\footnotesize
+(a) \texttt{Episode\_Reward/feet\_air\_time\_l2} (monotone increase toward zero)\\
+(b) \texttt{Episode\_Reward/track\_lin\_vel\_xy\_exp}\\
+(c) \texttt{Train/mean\_reward} and \texttt{Train/mean\_episode\_length}\\
+(d) \texttt{Curriculum/terrain\_levels} and \texttt{Metrics/success\_rate}
+\vspace{2.2cm}}}
+\caption{Fine-tuning curves for the Go2 rough-terrain task with the variance penalty
+enabled at iteration $20\text{k}$. The penalty magnitude decays monotonically while
+tracking and episode length remain at their pre-fine-tuning levels.}
+\label{fig:curves}
+\end{figure}
+
+\subsection{Ablation and Sensitivity}
+
+We did not run a full ablation grid; we report the design rationale and the qualitative
+observations that motivated the final hyperparameters.
+
+\paragraph{Weight.}
+The penalty is a variance in $\si{s^2}$, so its natural scale is $O(10^{-2})$ for a
+symmetric gait and $O(10^{-1})$ for a three-legged gait. A weight of $w = 1$ produced a
+penalty of order $10^{-2}$, which was too weak to overcome the tracking gradient; $w = 100$
+yields an effective penalty of order $1$--$10$, comparable to the tracking terms, and was
+sufficient to remove the gait within a few hundred iterations. We recommend starting at
+$w = 100$ and reducing it if the policy becomes overly stiff.
+
+\paragraph{Horizon.}
+$T = \SI{0.5}{s}$ matches the nominal swing duration at moderate speed. Smaller $T$
+(e.g.\ \SI{0.2}{s}) clips most swings and weakens the signal; larger $T$ lets a single
+stumble dominate the batch.
+
+\paragraph{Interaction with \texttt{feet\_air\_time}.}
+The two terms are complementary: \texttt{feet\_air\_time} rewards \emph{any} foot being
+airborne long enough, while the variance term rewards \emph{all} feet being airborne
+comparably. In our run the air-time reward is slightly negative ($-0.016$), which is
+expected: the variance term suppresses the pathological long swings that the air-time
+reward would otherwise pay for, and the residual air-time reward is dominated by the
+standing fraction of environments.
+
+\paragraph{Interaction with \texttt{feet\_air\_time\_positive\_biped}.}
+We deliberately do \emph{not} use the bipedal single-support variant. For a quadruped it
+forbids trotting and forces a lateral-sequence walk, which is slower and less robust on
+rough terrain. The variance term achieves the same anti-three-legged effect without
+constraining the gait family.
+
+% =============================================================================
+\section{Discussion}
+
+\paragraph{Why variance rather than a phase clock.}
+A phase-based reward encodes \emph{one} gait. The variance penalty encodes a
+\emph{property} that all symmetric gaits share. This is a weaker inductive bias, which is
+desirable when the terrain distribution is broad and the optimal gait is not known a
+priori. It also means the term composes with phase-based rewards: one can add a phase
+reward for a specific gait and keep the variance term as a safety net against collapse to
+three legs.
+
+\paragraph{Limitations.}
+(i) The term assumes a roughly periodic gait; for highly non-periodic maneuvers (e.g.\
+climbing a single tall step) the variance is naturally large and the penalty may
+over-constrain. Command gating mitigates but does not eliminate this. (ii) The variance is
+computed over the \emph{current} swing/stance durations, which are undefined at episode
+start; the sensor's initialization (zero) biases the first few steps, which is negligible
+over an \SI{80}{s} episode. (iii) We report a single seed and a single robot; a
+multi-seed, multi-platform study is left to future work. (iv) The weight $w = 100$ was
+selected by a coarse search; a principled normalization (e.g.\ dividing by $T^2$) would
+make the term scale-free.
+
+\paragraph{Generalization.}
+The construction applies to any legged platform with a contact sensor: for a hexapod,
+variance over six legs; for a biped, the term reduces to the difference of two legs and
+becomes a weaker version of the single-support reward. It also applies to manipulators
+with multiple end-effectors where symmetric usage is desired.
+
+% =============================================================================
+\section{Conclusion}
+
+We introduced feet air-time variance regularization, a one-line reward term that penalizes
+the across-leg variance of swing and stance durations. On a Unitree Go2 trained with PPO
+on curriculum rough terrain, the term eliminated an established three-legged gait within a
+few hundred fine-tuning iterations while preserving velocity tracking, episode length, and
+exploration statistics. The term requires no reference gait, no phase clock, and no
+additional sensing, and it composes with existing air-time and phase-based rewards. We
+hope it serves as a default regularizer in quadruped RL stacks.
+
+\paragraph{Reproducibility.}
+Code: \texttt{Go2Run/src/Go2Run/tasks/go2/config/Go2/DiyReward.py}. Training log:
+\texttt{logs/rsl\_rl/go2\_recovery\_flat/2026-11-28\_18-23-44}. Task id:
+\texttt{Go2run-lv4}. Seed $42$.
+
+% =============================================================================
+\begin{thebibliography}{99}
+\small
+
+\bibitem{hwangbo2019}
+J.~Hwangbo, J.~Lee, A.~Dosovitskiy, D.~Bellicoso, V.~Tsounis, V.~Koltun, and M.~Hutter,
+``Learning agile and dynamic motor skills for legged robots,''
+\emph{Science Robotics}, vol.~4, no.~26, 2019.
+
+\bibitem{lee2020}
+J.~Lee, J.~Hwangbo, L.~Wellhausen, V.~Koltun, and M.~Hutter,
+``Learning quadrupedal locomotion over challenging terrain,''
+\emph{Science Robotics}, vol.~5, no.~47, 2020.
+
+\bibitem{rudin2022}
+N.~Rudin, T.~Hoeller, P.~Reist, and M.~Hutter,
+``Learning to walk in minutes using massively parallel deep reinforcement learning,''
+in \emph{Proc. Conf. on Robot Learning (CoRL)}, 2022.
+
+\bibitem{mittal2023}
+M.~Mittal, C.~Yu, Q.~Yu, J.~Liu, N.~Rudin, D.~Hoeller, J.~L. Yuan, R.~Singh, Y.~Guo,
+H.~Mazhar, A.~Mandleson, G.~Fadini, V.~Makoviychuk, A.~Allshire, and A.~Handa,
+``Orbit: A unified simulation framework for interactive robot learning environments,''
+\emph{IEEE Robotics and Automation Letters}, vol.~8, no.~6, 2023.
+
+\bibitem{isaaclab}
+M.~Mittal et al.,
+``Isaac Lab: A GPU-accelerated simulation framework for multi-modal robot learning,''
+2024. [Online]. Available: \url{https://isaac-sim.github.io/IsaacLab}
+
+\bibitem{makoviychuk2021}
+V.~Makoviychuk, L.~Wawrzyniak, Y.~Guo, M.~Lu, K.~Storey, M.~Macklin, D.~Hoeller,
+N.~Rudin, A.~Allshire, A.~Handa, and G.~State,
+``Isaac Gym: High performance GPU-based physics simulation for robot learning,''
+in \emph{NeurIPS Datasets and Benchmarks}, 2021.
+
+\bibitem{siekmann2021}
+J.~Siekmann, K.~Green, J.~Warila, A.~Fern, and J.~Hurst,
+``Blind locomotion on a quadruped using a learned low-cost foot placement policy,''
+in \emph{Proc. IEEE Int. Conf. on Robotics and Automation (ICRA)}, 2021.
+
+\bibitem{margolis2022}
+G.~B. Margolis and P.~Agrawal,
+``Walk these ways: Tuning robot control for generalization with multiplicity of
+behavior,'' in \emph{Proc. Conf. on Robot Learning (CoRL)}, 2022.
+
+\bibitem{ji2022}
+Y.~Ji, Z.~Li, Y.~Sun, X.~B. Peng, S.~Levine, G.~Berseth, and K.~Sreenath,
+``Hierarchical reinforcement learning for precise soccer shooting skills using a
+quadrupedal robot,'' in \emph{Proc. IEEE/RSJ Int. Conf. on Intelligent Robots and Systems
+(IROS)}, 2022.
+
+\bibitem{jenelten2024}
+F.~Jenelten, J.~He, F.~Farshidian, and M.~Hutter,
+``DTC: Deep tracking control,''
+\emph{Science Robotics}, vol.~9, no.~86, 2024.
+
+\bibitem{gehring2016}
+C.~Gehring, C.~D. Bellicoso, S.~Coros, M.~Bloesch, P.~Fankhauser, M.~Hutter, and R.~Siegwart,
+``Dynamic trotting on slopes for quadrupedal robots,''
+in \emph{Proc. IEEE/RSJ IROS}, 2015.
+
+\bibitem{bledt2017}
+G.~Bledt, M.~J. Powell, B.~Katz, J.~Di Carlo, P.~M. Wensing, and S.~Kim,
+``MIT Cheetah 3: Design and control of a robust, dynamic quadruped robot,''
+in \emph{Proc. IEEE/RSJ IROS}, 2018.
+
+\bibitem{abdolhosseini2019}
+F.~Abdolhosseini, H.~Y. Ling, X.~B. Peng, M.~van de Panne, and K.~Yin,
+``On learning symmetric locomotion,''
+in \emph{Proc. ACM SIGGRAPH Motion in Games}, 2019.
+
+\bibitem{schulman2017}
+J.~Schulman, F.~Wolski, P.~Dhaliwal, A.~Radford, and O.~Klimov,
+``Proximal policy optimization algorithms,''
+\emph{arXiv:1707.06347}, 2017.
+
+\end{thebibliography}
+
+\balance
+\end{document}

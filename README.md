@@ -5,7 +5,8 @@ Go2Run 是基于标准 uv `src` 布局、可安装的 Isaac Lab 下游任务包�
 已注册的任务：
 - `Go2run-lv0`：平地速度跟踪和跌倒恢复。
 - `Go2run-lv1`–`Go2run-lv3`：逐步增加观测噪声、物理随机化和跌倒姿态范围。
-- `Go2run-lv4`：参考 Isaac Lab 官方 Go2 rough-terrain 示例配置独立奖励项、Go2 尺寸地形和地形难度课程，训练复杂地形行走。
+- `Go2run-lv4`：参考 Isaac Lab 官方 Go2 rough-terrain 示例配置独立奖励项、Go2 尺寸地形和地形难度课程，训练复杂地形行走。**不含任何步态奖励项**，作为步态优化的基线。
+- `Go2run-lv5`：继承 `Go2run-lv4` 的全部配置，额外加入两个步态奖励项（`feet_gait` 与 `feet_air_time_l2`），专门用于优化行走姿态、抑制「三条腿走路」。
 - `Go2run-lv4-demo`：直接继承 Isaac Lab 官方 Go2 rough-terrain 任务，并叠加 Go2Run 的观测噪声、姿态/速度重置、外力随机化和 Lv0–Lv4 速度命令。
 - 所有级别均使用 Isaac Lab 的高度扫描器，将机器人周围地形高度网格作为策略观测，并添加均匀随机噪声。
 
@@ -58,6 +59,10 @@ uv run isaaclab play --rl_library rsl_rl --task Go2run-lv0 --checkpoint latest
 uv run isaaclab train --rl_library rsl_rl --task Go2run-lv4
 uv run isaaclab play --rl_library rsl_rl --task Go2run-lv4 --checkpoint latest
 
+# 训练并运行带步态奖励的复杂地形行走策略（抑制三条腿走路）
+uv run isaaclab train --rl_library rsl_rl --task Go2run-lv5
+uv run isaaclab play --rl_library rsl_rl --task Go2run-lv5 --checkpoint latest
+
 # 基于官方 Go2 rough-terrain demo 训练并运行叠加随机化的策略
 uv run isaaclab train --rl_library rsl_rl --task Go2run-lv4-demo
 uv run isaaclab play --rl_library rsl_rl --task Go2run-lv4-demo --checkpoint latest
@@ -71,6 +76,80 @@ uv run isaaclab benchmark training --rl_library <RL_LIBRARY> --task <TASK_NAME> 
 ```
 
 使用 `physics=<PRESET>` 可选择 `isaaclab list_envs` 显示的物理预设。
+
+## 实验记录：抑制「三条腿走路」
+
+四足策略在粗糙地形速度跟踪任务中经常收敛到**三条腿步态**：一条腿被锁定在支撑相或被拖行，
+其余三条腿承载身体。这类解在分布内跟踪效果良好，但能量浪费、机械磨损不对称，且侧向扰动下
+鲁棒性差。
+
+### 奖励项设计
+
+两个步态奖励项均定义在 `src/Go2Run/tasks/go2/config/Go2/Lv5.py` 中，`Lv4.py` 保持为不含
+步态奖励的基线。
+
+| 奖励项 | 实现 | 权重 | 作用 |
+| --- | --- | --- | --- |
+| `feet_gait` | `velocity_mdp.feet_air_time_positive_biped` | `0.25` | 官方单脚支撑步态奖励，奖励抬脚时间并强制任意时刻仅一只脚支撑 |
+| `feet_air_time_l2` | `DiyReward.feet_air_time_l2` | `-1.0e2` | 自定义方差惩罚，惩罚四条腿腾空/支撑时长不均衡 |
+
+`feet_air_time_l2` 的核心思想：对称步态的特征不在于每只脚**腾空多久**，而在于这些时长在
+各腿之间的**离散程度**。三条腿步态中着地腿的 `t_air ≈ 0` 而其余腿 `t_air ≈ T`，方差被放大
+到 $T^2$ 量级，因此惩罚恰好在该失效模式中增大。
+
+> **注意**：`feet_gait` 的单脚支撑约束会禁止对角小跑，与 `feet_air_time_l2` 的目标冲突。
+> 做消融实验时应分别启用，不要同时开启。
+
+### 实验流程
+
+**第一步：训练基线策略（`Go2run-lv4`，不含步态奖励）**
+
+```bash
+uv run isaaclab train \
+  --rl_library rsl_rl \
+  --task Go2run-lv4 \
+  --num_envs 14514
+```
+
+产出 `logs/rsl_rl/go2_recovery_flat/2026-11-24_12-11-54/model_19999.pt`。该策略能完成
+粗糙地形速度跟踪，但存在明显的三条腿步态。
+
+**第二步：以基线为起点二次训练（`Go2run-lv5`，含步态奖励）**
+
+```bash
+uv run isaaclab train \
+  --rl_library rsl_rl \
+  --task Go2run-lv5 \
+  --checkpoint /home/zhenai/AI/RL/Go2Run/logs/rsl_rl/go2_recovery_flat/2026-11-24_12-11-54/model_19999.pt \
+  --num_envs 14514
+```
+
+### 已观察到的效果
+
+| 配置 | 日志 | 观察结果 |
+| --- | --- | --- |
+| `feet_air_time_l2` 权重 `-100` | `2026-11-27_22-24-20` | 约 **3800 次迭代**后三条腿走路明显减少 |
+| `feet_air_time_l2` 权重 `-100` | `2026-11-28_18-23-44` | 微调 5000 次迭代，方差惩罚从 `-0.553` 单调衰减到 `-0.315`（降幅 43%），跟踪性能保持 |
+
+### 待验证的调整
+
+1. **提高权重到 `-1e3`**：测试 5000 次迭代后的步态效果，观察是否进一步加速对称化，以及是否
+   因惩罚过强导致步态僵硬或跟踪性能下降。
+2. **测试官方 `feet_gait` 的表现**：单独启用 `feet_air_time_positive_biped`，与方差惩罚做对比，
+   评估单脚支撑约束在四足上的实际效果。
+
+### 计算效率观察
+
+训练耗时存在明显差异，可能原因如下：
+
+- **四脚朝天（翻倒）情况**：机器人翻倒后 `feet_air_time` 持续累积变得很大，可能导致相关计算
+  耗时增加；也可能是读取 `feet_air_time` 本身开销较大。
+- **从预训练模型二次训练**：由于起点策略已能稳定行走、不会出现四脚朝天，计算效率正常，
+  预计总耗时约为从零训练的一半（**10–12 小时**）。
+
+> 结论：`feet_air_time_l2` 应放在 `Lv5` 中专门用于优化行走姿态，而 `Lv4` 保持为干净的基线，
+> 便于对比与复现。
+「如果你发现在2026-11-28_18-44这个日志中显示的task为Go2run-lv4,那是因为我还没有来得及吧相关的奖励独立到lv5.」
 
 ## 项目结构
 

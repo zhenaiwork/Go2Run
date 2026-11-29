@@ -20,7 +20,6 @@ from isaaclab_physx.physics import PhysxCfg
 from isaaclab_tasks.core.velocity import mdp as velocity_mdp
 
 from ... import mdp
-from . import DiyReward
 from .Lv0 import Go2SceneCfg
 from .Lv3 import Go2Lv3EnvCfg
 
@@ -66,15 +65,15 @@ class Go2Lv4RewardsCfg:
     )
 # 创建多个奖励项，每个项包含一个函数、权重和可能的参数
 # 线性速度Z轴的L2范数奖励项，权重为-2.0，用于惩罚垂直方向的速度
-    lin_vel_z_l2 = RewTerm(func=velocity_mdp.lin_vel_z_l2, weight=-5e-3)
+    lin_vel_z_l2 = RewTerm(func=velocity_mdp.lin_vel_z_l2, weight=-2.5e-7)
 # 角速度XY平面的L2范数奖励项，权重为-0.05，用于惩罚水平方向的角速度
     ang_vel_xy_l2 = RewTerm(func=velocity_mdp.ang_vel_xy_l2, weight=-0.05)
 # 关节力矩的L2范数奖励项，权重为-0.0002，用于惩罚关节力矩
-    dof_torques_l2 = RewTerm(func=velocity_mdp.joint_torques_l2, weight=-0.02)
+    dof_torques_l2 = RewTerm(func=velocity_mdp.joint_torques_l2, weight=-0.0002)
 # 关节加速度的L2范数奖励项，权重为-2.5e-7，用于惩罚关节加速度
     dof_acc_l2 = RewTerm(func=velocity_mdp.joint_acc_l2, weight=-2.5e-7)
 # 动作变化率的L2范数奖励项，权重为-0.005，用于惩罚动作的快速变化
-    action_rate_l2 = RewTerm(func=velocity_mdp.action_rate_l2, weight=-0.05)
+    action_rate_l2 = RewTerm(func=velocity_mdp.action_rate_l2, weight=-0.005)
 # 脚部悬空时间的奖励项，权重为0.01，用于奖励脚部悬空时间
     feet_air_time = RewTerm(
         func=velocity_mdp.feet_air_time,
@@ -85,28 +84,8 @@ class Go2Lv4RewardsCfg:
             "threshold": 0.5,
         },
     )
-    # 步态奖励项：奖励抬脚时间，并保证任意时刻只有一只脚处于支撑相（单脚支撑）
-    # 该奖励项使用velocity_mdp中的feet_air_time_positive_biped函数
-    # feet_gait = RewTerm(
-    #     func=velocity_mdp.feet_air_time_positive_biped,
-    #     weight=0.25,
-    #     params={
-    #         "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"),
-    #         "command_name": "base_velocity",
-    #         "threshold": 0.4,
-    #     },
-    # )
-    # 自定义奖励项：惩罚四条腿抬脚时间不均衡，抑制“三条腿走路”
-    # 该奖励项使用DiyReward中的feet_air_time_l2函数（方差越小越好，故权重为负）
-    feet_air_time_l2 = RewTerm(
-        func=DiyReward.feet_air_time_l2,
-        weight=-1.0,
-        params={
-            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"),
-            "command_name": "base_velocity",
-            "max_time": 0.5,
-        },
-    )
+    # 注意：步态相关奖励项（feet_gait / feet_air_time_l2）已抽离到 Lv5.py，
+    # 本文件仅保留基础奖励项，作为不含步态奖励的基线配置。
     # 初始化不需要的联系人变量为None
     undesired_contacts = None
     # 创建一个关于方向L2范数的奖励项，初始权重为0.0

@@ -15,3 +15,6 @@ wandb/
 .vscode/settings.json
 .vscode/launch.json
 pyrightconfig.json
+
+# 大型训练日志归档（2GB+，不入库）
+*.zip

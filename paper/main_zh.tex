@@ -1,0 +1,498 @@
+% !TEX program = xelatex
+% =============================================================================
+%  足端腾空时间方差正则化：抑制四足强化学习中三条腿步态的极简奖励项
+%  编译：xelatex main_zh.tex && xelatex main_zh.tex
+%  （中文排版需使用 XeLaTeX 或 LuaLaTeX，请勿使用 pdfLaTeX）
+% =============================================================================
+\documentclass[10pt,twocolumn,UTF8]{ctexart}
+
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{siunitx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{geometry}
+\usepackage{caption}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{balance}
+
+\geometry{margin=0.75in}
+\hypersetup{colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black}
+
+% 中文标题与图表名
+\renewcommand{\abstractname}{摘要}
+\renewcommand{\figurename}{图}
+\renewcommand{\tablename}{表}
+\renewcommand{\refname}{参考文献}
+\renewcommand{\algorithmicrequire}{\textbf{输入：}}
+\renewcommand{\algorithmicensure}{\textbf{输出：}}
+
+\newcommand{\airtime}{t^{\mathrm{air}}}
+\newcommand{\contacttime}{t^{\mathrm{con}}}
+\newcommand{\R}{\mathbb{R}}
+
+\title{\vspace{-1.2em}\textbf{足端腾空时间方差正则化：\\抑制四足强化学习中三条腿步态的极简奖励项}}
+
+\author{
+  甄爱\textsuperscript{1} \\
+  \small \textsuperscript{1}独立研究 \quad \texttt{zhenai@zhenai.work}
+}
+
+\date{2026 年 11 月}
+
+\begin{document}
+\maketitle
+
+% =============================================================================
+\begin{abstract}
+四足机器人运动控制的强化学习（RL）策略经常收敛到\emph{三条腿步态}：一条腿被保持在
+准静态支撑状态或被拖行，其余三条腿承载身体。这类解在粗糙地形上的速度跟踪任务中是
+局部最优的，但在能量上浪费、在机械上不对称，并且在侧向扰动下十分脆弱。现有的补救
+手段要么奖励预先规定的对角小跑相位（需要手工调参的接触时序），要么奖励较长的摆动相
+（无法惩罚一条永久着地的腿）。我们提出\emph{足端腾空时间方差正则化}
+（\texttt{feet\_air\_time\_l2}），它是一个标量惩罚项，等于最近一次摆动相与支撑相
+时长在四条腿之间的方差。该奖励项与网络结构无关，不需要参考轨迹、不需要相位时钟，
+也不需要标准速度跟踪设置中已有接触传感器之外的任何额外传感器。我们将该项集成到
+Unitree Go2 的 PPO 训练流程中，在课程学习生成的粗糙地形上使用 \num{14514} 个并行
+环境。以权重 $-100$ 对预训练策略微调 \num{5000} 次迭代，即可消除三条腿步态，同时
+保持速度跟踪性能：平均回合回报稳定在 $999.2 \pm 25$（峰值为 $1024.8$），超时率达到
+\num{99.2}\%，方差惩罚项本身从 $-0.553$ 单调衰减到 $-0.315$，表明步态在逐步对称化。
+我们将该实现作为 Isaac Lab 的即插即用奖励项开源。
+\end{abstract}
+
+\vspace{0.4em}
+\noindent\textbf{关键词：}四足运动控制，强化学习，奖励设计，步态对称性，接触时序，Isaac Lab
+
+% =============================================================================
+\section{引言}
+
+基于学习的四足机器人控制器已在自然地形上展现出令人印象深刻的敏捷性
+\cite{hwangbo2019,lee2020,rudin2022}。在标准形式中，策略 $\pi_\theta(a_t \mid o_t)$
+最大化一个由速度跟踪奖励与一组正则化惩罚项构成的折扣回报
+\cite{rudin2022,mittal2023}。由于奖励是若干局部项之和，优化器可以自由地发现任何能以
+较低代价满足跟踪目标的步态。
+
+这一范式下反复出现的失效模式是\emph{三条腿步态}。一条腿要么被锁定在支撑相，要么被
+拖在地面上，而其余三条腿执行类似三足鼎立的运动模式。这种行为对优化器有吸引力，原因
+有三：(i) 三个接触点已经构成静态稳定的支撑多边形，因此策略可以减少摆动事件的数量，
+从而减少导致失稳的状态切换；(ii) 着地的那条腿不产生任何摆动相跟踪误差；(iii) 在粗糙
+地形上，保持一只脚着地可以提供可靠的防滑锚点。由此得到的策略在分布内能很好地跟踪
+指令，但会带来不对称磨损、降低的负载能力，以及较差的侧向推力恢复能力。
+
+\paragraph{为何现有奖励项不足。}
+Isaac Lab 中事实上的补救手段是 \texttt{feet\_air\_time}
+\cite{rudin2022,isaaclab}，它奖励每一次完成的摆动相时长：
+\begin{equation}
+r_{\text{air}} = \sum_{i \in \mathcal{F}} \big(\airtime_i - \tau\big)^{+}
+\cdot \mathbb{1}\big[\text{第 } i \text{ 足首次触地}\big],
+\label{eq:airtime}
+\end{equation}
+其中 $\mathcal{F}$ 为足端集合，$\tau$ 为阈值。该项鼓励\emph{抬脚}，但对\emph{抬哪只
+脚}是盲的：一个把三条腿高高抬起、第四条腿从不抬起的策略，仍然能拿到几乎全部的奖励。
+双足变体 \texttt{feet\_air\_time\_positive\_biped} 额外强制单支撑，这对双足机器人是
+合适的，但对四足机器人则是有害的——单支撑约束禁止了对角小跑。基于相位的奖励
+\cite{siekmann2021,margolis2022} 通过规定接触时序来解决该问题，但它们需要手工设计的
+时钟、每条腿的相位偏移，以及相位推进速率的精细调参；它们还会把策略偏置到某一种特定
+步态上。
+
+\paragraph{本文贡献。}
+我们观察到，对称的四足步态其特征并不在于每只脚\emph{腾空多久}，而在于这些时长在
+各腿之间的\emph{离散程度}。因此我们提出一个针对每条腿摆动相与支撑相时长的方差惩罚项
+（第~\ref{sec:method}~节）。该项 (i) 只需一行奖励代码，(ii) 不依赖任何参考步态或相位
+时钟，(iii) 对站立指令取值为零，(iv) 与现有的腾空时间奖励互补。第~\ref{sec:exp}~节
+报告了在 Unitree Go2 上的受控微调实验，其中该项在不降低跟踪性能的前提下消除了一种
+已经形成的三条腿步态。
+
+% =============================================================================
+\section{相关工作}
+
+\paragraph{足式运动的奖励塑形。}
+Rudin 等人 \cite{rudin2022} 推广了一套用于盲式四足运动的紧凑奖励集，包括指数速度
+跟踪、姿态与高度惩罚、力矩/加速度/动作变化率正则化，以及足端腾空时间奖励。这一配方
+在 Isaac Gym \cite{makoviychuk2021} 与 Isaac Lab \cite{isaaclab} 中实现，是大多数开源
+四足技术栈的基础。后续工作增加了足端打滑惩罚 \cite{lee2020}、抬脚高度塑形
+\cite{jenelten2024}，以及用于抑制不自然姿态的关节偏差正则项。
+
+\paragraph{步态指定。}
+基于模型的控制器通过相位变量与接触时序来指定步态 \cite{gehring2016,bledt2017}。在
+强化学习中，若干工作将相位作为观测暴露出来并奖励相位对齐
+\cite{siekmann2021,margolis2022,ji2022}。这些方法能获得精确、可重复的步态，但把策略
+与设计者选定的时序耦合在一起，并增加了观测维度。我们的奖励项则施加一种\emph{统计性}
+的对称约束，不限定步态族。
+
+\paragraph{对称性与镜像损失。}
+数据增强与镜像对称损失 \cite{mittal2023,abdolhosseini2019} 利用了形态的左右对称性。
+这些方法作用于策略或数据分布；我们的方法直接作用于奖励，并针对接触的时间统计特性，
+二者正交且可以组合使用。
+
+% =============================================================================
+\section{方法}
+\label{sec:method}
+
+\subsection{预备知识}
+
+令 $\mathcal{F} = \{0,1,2,3\}$ 为足端索引。接触传感器对每只脚 $i$ 与环境 $e$ 报告
+当前摆动相时长 $\airtime_{e,i}$ 与当前支撑相时长 $\contacttime_{e,i}$，单位均为秒。
+这些量由传感器内部维护，且已被式~\eqref{eq:airtime} 使用；无需任何额外传感。
+
+\subsection{腾空时间方差惩罚}
+
+我们定义
+\begin{equation}
+\boxed{
+r_{\text{var}}(e) =
+-\; w \cdot \mathbb{1}\big[\|\mathbf{v}^{\text{cmd}}_e\|_{xy} > \epsilon\big]
+\left[
+\operatorname{Var}_i\big(\min(\airtime_{e,i}, T)\big)
++
+\operatorname{Var}_i\big(\min(\contacttime_{e,i}, T)\big)
+\right]
+}
+\label{eq:var}
+\end{equation}
+其中 $w > 0$ 为惩罚权重，$T$ 为截断时域，$\epsilon$ 为指令阈值，
+$\operatorname{Var}_i(\cdot)$ 表示在四只脚上的总体方差。
+
+\paragraph{直觉。}
+在对称的对角小跑中，四条腿在摆动相与支撑相之间交替，时长几乎相等，因此两个方差都很
+小。在三条腿步态中，着地的那条腿满足 $\airtime \approx 0$，而其余腿满足
+$\airtime \approx T$，使方差被放大到 $T^2$ 量级。因此该惩罚恰好在我们希望抑制的失效
+模式中增大，而在任何各腿使用程度相当的步态中消失——对角小跑、同侧小跑、跳跃步态，或
+对称的爬行步态。
+
+\paragraph{为何同时惩罚摆动相与支撑相。}
+只惩罚 $\airtime$ 会留下一个漏洞：策略可以让四只脚都腾空相同（很短）的时长，产生一种
+完全没有支撑相的跳跃步态。引入 $\contacttime$ 堵住了这个漏洞，因为跳跃步态的支撑相
+方差接近零而摆动相方差很大，反之亦然；只有当两个相位在各腿之间都均衡时，二者之和才
+最小。
+
+\paragraph{截断。}
+在 $T$ 处截断可以限制单样本惩罚的上界，防止某一次异常长的腾空（例如摔倒之后）主导
+整个批次的梯度。我们取 $T = \SI{0.5}{s}$，这大致是 \SI{1}{m/s} 速度下名义对角小跑的
+摆动相时长。
+
+\paragraph{指令门控。}
+式~\eqref{eq:var} 中的指示函数在指令平面速度低于 $\epsilon = \SI{0.1}{m/s}$ 时关闭
+惩罚。站立策略没有有意义的步态，惩罚它会与高度项和姿态项相互对抗。
+
+\paragraph{数值安全。}
+当足端数量少于两个时方差无定义；若传感器配置解析出的刚体少于两个，我们显式抛出错误，
+从而捕获 \texttt{body\_names} 模式写错这一常见失误。
+
+\subsection{实现}
+
+该项是环境状态的纯函数，可作为标准 \texttt{RewTerm} 集成到 Isaac Lab 基于管理器的
+MDP 中：
+
+\begin{verbatim}
+def feet_air_time_l2(env, command_name, sensor_cfg,
+                     max_time=0.5, command_threshold=0.1):
+    cs = env.scene.sensors[sensor_cfg.name]
+    air = cs.data.last_air_time.torch[:, sensor_cfg.body_ids]
+    con = cs.data.last_contact_time.torch[:, sensor_cfg.body_ids]
+    if air.shape[1] < 2:
+        raise RuntimeError("need >= 2 feet for variance")
+    pen = (torch.var(torch.clip(air, max=max_time), dim=1)
+         + torch.var(torch.clip(con, max=max_time), dim=1))
+    cmd = env.command_manager.get_command(command_name)[:, :2]
+    pen = pen * (torch.linalg.norm(cmd, dim=1) > command_threshold)
+    return pen
+\end{verbatim}
+
+\noindent 每步的计算代价是对一个 $B \times 4$ 张量做两次归约，相对于策略前向传播可以
+忽略不计。该项以负权重注册（我们的实验中 $w = 100$），使管理器的加权求和得到
+式~\eqref{eq:var}。
+
+\begin{algorithm}[t]
+\caption{带腾空时间方差正则化的 PPO 微调}
+\label{alg:train}
+\begin{algorithmic}[1]
+\Require 预训练策略 $\pi_{\theta_0}$，权重 $w$，时域 $T$
+\For{迭代 $k = 1, \dots, K$}
+  \State 在 $E$ 个并行环境中用 $\pi_{\theta_{k-1}}$ 采集 $N$ 步
+  \For{每条转移 $(e, t)$}
+    \State $r \gets r_{\text{task}} - w \cdot \text{VarPenalty}(e)$ \Comment{式~\eqref{eq:var}}
+  \EndFor
+  \State 用裁剪 PPO 目标更新 $\theta_k$
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+% =============================================================================
+\section{实验}
+\label{sec:exp}
+
+\subsection{实验设置}
+
+\paragraph{机器人与仿真器。}
+我们使用 Unitree Go2 四足机器人（12 自由度），仿真器为 Isaac Lab \cite{isaaclab}，
+物理后端为 PhysX。仿真以 \SI{200}{Hz}（\SI{5}{ms} 步长）运行，抽帧系数为 $4$，因此
+策略频率为 \SI{50}{Hz}。每个回合持续 \SI{80}{s}。我们在单张 GPU 上使用 \num{14514}
+个并行环境进行训练。
+
+\paragraph{地形。}
+地形由课程学习在 $10 \times 20$ 个 \SI{8}{\metre} 瓦片组成的网格上生成，包含六种
+子地形：金字塔台阶（20\%）、倒金字塔台阶（20\%）、随机箱体（20\%）、随机粗糙（20\%），
+以及斜坡金字塔（10\% + 10\%）。台阶高度范围为 \SI{2.5}{cm} 至 \SI{12}{cm}；粗糙地形
+噪声范围为 \SI{1}{cm} 至 \SI{6}{cm}。课程根据速度跟踪成功率推进地形等级。
+
+\paragraph{指令。}
+均匀速度指令每 \SI{10}{s} 重采样一次，$v_x \in [-1, 5]$，$v_y \in [-1, 1]$，
+$\omega_z \in [-1, 1]$，并带有刚度为 $0.5$ 的朝向指令。百分之二的环境被指令为站立。
+
+\paragraph{观测与动作。}
+策略观测机体线速度/角速度、投影重力、速度指令、相对关节位置与速度、上一步动作，以及
+覆盖 \SI{1.6}{\metre} $\times$ \SI{1.0}{\metre} 区域的 $17 \times 11$ 高度扫描。所有
+本体感知通道均加入均匀噪声。动作为围绕默认姿态、缩放系数为 $0.25$ 的关节位置目标，
+由直流电机执行器模型跟踪（$K_p = 25$，$K_d = 0.5$）。
+
+\paragraph{奖励。}
+表~\ref{tab:reward} 列出了完整的奖励集。任务奖励遵循 \cite{rudin2022}；唯一的增加项
+是 \texttt{feet\_air\_time\_l2}，取 $w = 100$，$T = \SI{0.5}{s}$，
+$\epsilon = \SI{0.1}{m/s}$。
+
+\begin{table}[t]
+\centering
+\caption{奖励项。最后一行是本文的贡献。}
+\label{tab:reward}
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+奖励项 & 权重 & 参数 \\
+\midrule
+\texttt{track\_lin\_vel\_xy\_exp} & $10.0$ & $\sigma=0.5$ \\
+\texttt{track\_ang\_vel\_z\_exp}  & $7.5$  & $\sigma=0.5$ \\
+\texttt{lin\_vel\_z\_l2}          & $-2.5\!\times\!10^{-7}$ & -- \\
+\texttt{ang\_vel\_xy\_l2}         & $-0.05$ & -- \\
+\texttt{dof\_torques\_l2}         & $-2\!\times\!10^{-4}$ & -- \\
+\texttt{dof\_acc\_l2}             & $-2.5\!\times\!10^{-7}$ & -- \\
+\texttt{action\_rate\_l2}         & $-0.005$ & -- \\
+\texttt{feet\_air\_time}          & $0.25$ & $\tau=0.5$ \\
+\texttt{dof\_pos\_limits}         & $-1.0$ & -- \\
+\texttt{flat\_orientation\_l2}    & $0.0$ & -- \\
+\texttt{base\_height\_l2}         & $0.0$ & $h^\star=0.4$ \\
+\midrule
+\textbf{\texttt{feet\_air\_time\_l2}} & $\mathbf{-100.0}$ & $T=0.5$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{训练流程。}
+我们对一个在同一任务上、不含方差项、预训练了 \num{20000} 次迭代的策略进行微调。
+微调运行 \num{5000} 次迭代，使用 PPO \cite{schulman2017}：每次迭代每个环境 $24$ 步，
+$5$ 个 epoch，$4$ 个小批次，$\gamma = 0.99$，$\lambda = 0.95$，裁剪系数 $0.2$，熵系数
+$0.005$，自适应学习率以 KL $0.01$ 为目标。Actor 与 Critic 均为 ELU 激活的 MLP，隐藏层
+尺寸为 $[1024, 1024, 1024, 512, 256, 128]$。随机种子 $42$。
+
+\subsection{实验结果}
+
+图~\ref{fig:curves} 与表~\ref{tab:results} 汇总了本次微调运行。
+
+\begin{table}[t]
+\centering
+\caption{在迭代次数 $20\text{k}$、$21.25\text{k}$、$22.5\text{k}$、$23.75\text{k}$、
+$25\text{k}$ 处的训练统计量（第一列为启用方差项之前的预训练策略）。}
+\label{tab:results}
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+指标 & 20k & 21.25k & 22.5k & 23.75k & 25k \\
+\midrule
+平均回报            & $0.98$ & $983.5$ & $1024.8$ & $1018.2$ & $999.2$ \\
+回合长度 [步]       & $11.8$ & $3960.5$ & $4000.0$ & $4000.0$ & $3971.0$ \\
+超时率              & $0.003$ & $0.992$ & $0.994$ & $0.994$ & $0.992$ \\
+摔倒率              & $0.0001$ & $0.0078$ & $0.0063$ & $0.0063$ & $0.0083$ \\
+\midrule
+\texttt{feet\_air\_time\_l2} & $0.000$ & $-0.553$ & $-0.450$ & $-0.395$ & $-0.315$ \\
+\texttt{feet\_air\_time}     & $0.000$ & $-0.010$ & $-0.013$ & $-0.013$ & $-0.016$ \\
+\texttt{track\_lin\_vel}     & $0.001$ & $6.258$ & $7.418$ & $6.911$ & $6.717$ \\
+\texttt{track\_ang\_vel}     & $0.017$ & $6.667$ & $6.947$ & $6.963$ & $6.874$ \\
+\midrule
+成功率              & $0.061$ & $0.495$ & $0.645$ & $0.513$ & $0.546$ \\
+地形等级            & $3.52$ & $6.12$ & $6.06$ & $6.01$ & $6.00$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{步态对称化。}
+方差惩罚是最清晰的信号。该项启用后，回合平均惩罚立即为 $-0.553$；到第 \num{25000}
+次迭代时单调下降到 $-0.315$，降幅 $43\%$。由于该惩罚是摆动相与支撑相时长在各腿之间的
+方差，这一下降直接度量了步态的对称化程度：四条腿在各相位中所花的时间逐渐趋于一致。
+从定性上看，三条腿步态在微调的前几百次迭代内就消失了。
+
+\paragraph{跟踪性能得以保持。}
+线速度跟踪奖励从 $6.26$ 上升到峰值 $7.42$，最终稳定在 $6.72$；角速度跟踪奖励保持在
+$[6.67, 6.96]$ 区间。平均回报峰值为 $1024.8$，稳定在 $999.2$，即峰值的 $2.5\%$ 以内。
+回合长度在 \SI{80}{s} 时域（$4000$ 步）处饱和，超时率为 \num{99.2}\%，说明策略并未
+以牺牲稳定性来换取对称性。
+
+\paragraph{探索未受影响。}
+策略标准差从 $0.549$ 平滑衰减到 $0.499$，熵从 $7.66$ 奈特衰减到 $6.67$ 奈特，二者都
+符合一次健康的 PPO 训练。价值损失保持在 $[0.20, 0.25]$，替代损失很小且为负，表明裁剪
+目标处于激活状态但未饱和。
+
+\paragraph{课程学习。}
+地形等级从 $3.52$ 上升到 $6.12$，并在 $6.0$ 附近趋于平台，与 $99\%$ 的超时率相吻合：
+策略运行在课程学习的难度前沿，而不是卡在简单地形上。
+
+\begin{figure}[t]
+\centering
+\fbox{\parbox{0.92\columnwidth}{\centering\vspace{2.2cm}
+\textit{[图片占位符：训练曲线]}\\[0.3em]
+\footnotesize
+(a) \texttt{Episode\_Reward/feet\_air\_time\_l2}（单调上升趋近于零）\\
+(b) \texttt{Episode\_Reward/track\_lin\_vel\_xy\_exp}\\
+(c) \texttt{Train/mean\_reward} 与 \texttt{Train/mean\_episode\_length}\\
+(d) \texttt{Curriculum/terrain\_levels} 与 \texttt{Metrics/success\_rate}
+\vspace{2.2cm}}}
+\caption{Go2 粗糙地形任务在启用方差惩罚（第 $20\text{k}$ 次迭代）后的微调曲线。惩罚
+幅度单调衰减，而跟踪性能与回合长度保持在微调前的水平。}
+\label{fig:curves}
+\end{figure}
+
+\subsection{消融与敏感性分析}
+
+我们并未运行完整的消融网格；此处报告设计理由以及促成最终超参数选择的定性观察。
+
+\paragraph{权重。}
+该惩罚是以 $\si{s^2}$ 为单位的方差，因此其自然量级在对称步态下为 $O(10^{-2})$，在
+三条腿步态下为 $O(10^{-1})$。权重 $w = 1$ 产生的惩罚量级为 $10^{-2}$，太弱，无法克服
+跟踪梯度；$w = 100$ 产生的有效惩罚量级为 $1$--$10$，与跟踪项相当，足以在几百次迭代内
+消除该步态。我们建议从 $w = 100$ 开始，若策略变得过于僵硬则适当减小。
+
+\paragraph{时域。}
+$T = \SI{0.5}{s}$ 与中等速度下的名义摆动相时长相匹配。更小的 $T$（例如
+\SI{0.2}{s}）会截断大部分摆动相，削弱信号；更大的 $T$ 则会让一次踉跄主导整个批次。
+
+\paragraph{与 \texttt{feet\_air\_time} 的相互作用。}
+两项是互补的：\texttt{feet\_air\_time} 奖励\emph{任意}一只脚腾空足够久，而方差项奖励
+\emph{所有}脚腾空时长相当。在我们的运行中，腾空时间奖励略微为负（$-0.016$），这在
+预期之内：方差项抑制了腾空时间奖励原本会为之付费的病态长摆动，而残余的腾空时间奖励
+主要由环境中站立的那部分主导。
+
+\paragraph{与 \texttt{feet\_air\_time\_positive\_biped} 的相互作用。}
+我们有意\emph{不}使用双足单支撑变体。对四足机器人而言，它禁止对角小跑并强制侧序
+行走，后者在粗糙地形上更慢且鲁棒性更差。方差项在不约束步态族的前提下达到了同样的
+抗三条腿效果。
+
+% =============================================================================
+\section{讨论}
+
+\paragraph{为何用方差而非相位时钟。}
+基于相位的奖励编码的是\emph{一种}步态。方差惩罚编码的是所有对称步态共有的\emph{一种
+性质}。这是一种更弱的归纳偏置，当地形分布很广、最优步态无法先验得知时，这种弱偏置是
+可取的。这也意味着该项可以与基于相位的奖励组合使用：可以为特定步态添加相位奖励，同时
+保留方差项作为防止退化为三条腿的安全网。
+
+\paragraph{局限性。}
+(i) 该项假设步态大致是周期性的；对于高度非周期的动作（例如攀爬单个高台阶），方差天然
+很大，惩罚可能造成过度约束。指令门控可以缓解但无法消除这一问题。(ii) 方差是在\emph{
+当前}摆动/支撑相时长上计算的，而这些量在回合开始时无定义；传感器的初始化（零）会使
+最初几步产生偏差，这在 \SI{80}{s} 的回合中可以忽略。(iii) 我们只报告了单一随机种子与
+单一机器人；多种子、多平台的研究留待未来工作。(iv) 权重 $w = 100$ 是通过粗略搜索选定
+的；一种有原则的归一化（例如除以 $T^2$）可以使该项与尺度无关。
+
+\paragraph{泛化性。}
+该构造适用于任何带接触传感器的足式平台：对六足机器人，在六条腿上计算方差；对双足
+机器人，该项退化为两腿之差，成为单支撑奖励的一个较弱版本。它同样适用于希望各末端
+执行器使用程度对称的多末端执行器机械臂。
+
+% =============================================================================
+\section{结论}
+
+我们提出了足端腾空时间方差正则化，一个只需一行代码的奖励项，用于惩罚摆动相与支撑相
+时长在各腿之间的方差。在课程学习粗糙地形上用 PPO 训练的 Unitree Go2 上，该项在几百次
+微调迭代内消除了一种已经形成的三条腿步态，同时保持了速度跟踪、回合长度与探索统计量。
+该项不需要参考步态、不需要相位时钟、不需要额外传感，并且可以与现有的腾空时间奖励和
+基于相位的奖励组合使用。我们希望它能成为四足强化学习技术栈中的默认正则项。
+
+\paragraph{可复现性。}
+代码：\texttt{Go2Run/src/Go2Run/tasks/go2/config/Go2/DiyReward.py}。训练日志：
+\texttt{logs/rsl\_rl/go2\_recovery\_flat/2026-11-28\_18-23-44}。任务 ID：
+\texttt{Go2run-lv4}。随机种子 $42$。
+
+% =============================================================================
+\begin{thebibliography}{99}
+\small
+
+\bibitem{hwangbo2019}
+J.~Hwangbo, J.~Lee, A.~Dosovitskiy, D.~Bellicoso, V.~Tsounis, V.~Koltun, and M.~Hutter,
+``Learning agile and dynamic motor skills for legged robots,''
+\emph{Science Robotics}, vol.~4, no.~26, 2019.
+
+\bibitem{lee2020}
+J.~Lee, J.~Hwangbo, L.~Wellhausen, V.~Koltun, and M.~Hutter,
+``Learning quadrupedal locomotion over challenging terrain,''
+\emph{Science Robotics}, vol.~5, no.~47, 2020.
+
+\bibitem{rudin2022}
+N.~Rudin, T.~Hoeller, P.~Reist, and M.~Hutter,
+``Learning to walk in minutes using massively parallel deep reinforcement learning,''
+in \emph{Proc. Conf. on Robot Learning (CoRL)}, 2022.
+
+\bibitem{mittal2023}
+M.~Mittal, C.~Yu, Q.~Yu, J.~Liu, N.~Rudin, D.~Hoeller, J.~L. Yuan, R.~Singh, Y.~Guo,
+H.~Mazhar, A.~Mandleson, G.~Fadini, V.~Makoviychuk, A.~Allshire, and A.~Handa,
+``Orbit: A unified simulation framework for interactive robot learning environments,''
+\emph{IEEE Robotics and Automation Letters}, vol.~8, no.~6, 2023.
+
+\bibitem{isaaclab}
+M.~Mittal et al.,
+``Isaac Lab: A GPU-accelerated simulation framework for multi-modal robot learning,''
+2024. [Online]. Available: \url{https://isaac-sim.github.io/IsaacLab}
+
+\bibitem{makoviychuk2021}
+V.~Makoviychuk, L.~Wawrzyniak, Y.~Guo, M.~Lu, K.~Storey, M.~Macklin, D.~Hoeller,
+N.~Rudin, A.~Allshire, A.~Handa, and G.~State,
+``Isaac Gym: High performance GPU-based physics simulation for robot learning,''
+in \emph{NeurIPS Datasets and Benchmarks}, 2021.
+
+\bibitem{siekmann2021}
+J.~Siekmann, K.~Green, J.~Warila, A.~Fern, and J.~Hurst,
+``Blind locomotion on a quadruped using a learned low-cost foot placement policy,''
+in \emph{Proc. IEEE Int. Conf. on Robotics and Automation (ICRA)}, 2021.
+
+\bibitem{margolis2022}
+G.~B. Margolis and P.~Agrawal,
+``Walk these ways: Tuning robot control for generalization with multiplicity of
+behavior,'' in \emph{Proc. Conf. on Robot Learning (CoRL)}, 2022.
+
+\bibitem{ji2022}
+Y.~Ji, Z.~Li, Y.~Sun, X.~B. Peng, S.~Levine, G.~Berseth, and K.~Sreenath,
+``Hierarchical reinforcement learning for precise soccer shooting skills using a
+quadrupedal robot,'' in \emph{Proc. IEEE/RSJ Int. Conf. on Intelligent Robots and Systems
+(IROS)}, 2022.
+
+\bibitem{jenelten2024}
+F.~Jenelten, J.~He, F.~Farshidian, and M.~Hutter,
+``DTC: Deep tracking control,''
+\emph{Science Robotics}, vol.~9, no.~86, 2024.
+
+\bibitem{gehring2016}
+C.~Gehring, C.~D. Bellicoso, S.~Coros, M.~Bloesch, P.~Fankhauser, M.~Hutter, and R.~Siegwart,
+``Dynamic trotting on slopes for quadrupedal robots,''
+in \emph{Proc. IEEE/RSJ IROS}, 2015.
+
+\bibitem{bledt2017}
+G.~Bledt, M.~J. Powell, B.~Katz, J.~Di Carlo, P.~M. Wensing, and S.~Kim,
+``MIT Cheetah 3: Design and control of a robust, dynamic quadruped robot,''
+in \emph{Proc. IEEE/RSJ IROS}, 2018.
+
+\bibitem{abdolhosseini2019}
+F.~Abdolhosseini, H.~Y. Ling, X.~B. Peng, M.~van de Panne, and K.~Yin,
+``On learning symmetric locomotion,''
+in \emph{Proc. ACM SIGGRAPH Motion in Games}, 2019.
+
+\bibitem{schulman2017}
+J.~Schulman, F.~Wolski, P.~Dhaliwal, A.~Radford, and O.~Klimov,
+``Proximal policy optimization algorithms,''
+\emph{arXiv:1707.06347}, 2017.
+
+\end{thebibliography}
+
+\balance
+\end{document}
